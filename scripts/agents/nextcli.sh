@@ -62,16 +62,22 @@ fi
 if [ -n "${CHECKS_MAX_TURNS:-}" ] && [ "$CHECKS_MAX_TURNS" != "0" ]; then
   args+=(--max-turns "$CHECKS_MAX_TURNS")
 fi
-# At --max-time the agent gives a final answer and exits 3 too. cn before
-# 0.13.0 has no --max-time and would reject it, so look for it in the help
-# first. (Not `cn --help | grep -q`: with pipefail, grep closing the pipe early
+# Newer flags are looked for in the help first: an older cn would reject
+# them. (Not `cn --help | grep -q`: with pipefail, grep closing the pipe early
 # fails the test.)
+cn_help="$(cn --help 2>/dev/null || true)"
+# At --max-time the agent gives a final answer and exits 3 too (cn 0.13.0+)
 if [ -n "${CHECKS_MAX_TIME:-}" ]; then
-  cn_help="$(cn --help 2>/dev/null || true)"
   case "$cn_help" in
     *"--max-time <"*) args+=(--max-time "$CHECKS_MAX_TIME") ;;
   esac
 fi
+# Read, List, Diff and Search stay inside the checkout, so the pull request
+# can't have the model quote a file from elsewhere on the runner (the config
+# file that holds the key, another process's environment) into the comment
+case "$cn_help" in
+  *"--confine-reads "*) args+=(--confine-reads) ;;
+esac
 
 # Not exec: the trap must remove the config file when cn exits.
 set +e

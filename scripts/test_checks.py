@@ -2123,6 +2123,9 @@ class NextcliAgentArgsTest(unittest.TestCase):
 
     HELP = "  --max-turns <n>          Model calls allowed in one run\n"
     HELP_WITH_MAX_TIME = HELP + "  --max-time <seconds>     Seconds cn may run\n"
+    HELP_WITH_CONFINE_READS = (
+        HELP_WITH_MAX_TIME + "  --confine-reads          Let Read, List, Diff and Search\n"
+    )
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2195,6 +2198,17 @@ class NextcliAgentArgsTest(unittest.TestCase):
         rule = Path(args[args.index("--rule") + 1])
         self.assertTrue(rule.is_absolute())
         self.assertIn('"verdict": "PASS" or "FAIL"', rule.read_text())
+
+    def test_reads_are_confined_when_cn_has_the_flag(self):
+        self.help.write_text(self.HELP_WITH_CONFINE_READS)
+        args = self.run_agent("30", "540")
+        self.assertIn("--confine-reads", args)
+        self.assertEqual(args[-1], "Check.")
+
+    def test_an_older_cn_runs_without_confine_reads(self):
+        args = self.run_agent("30", "540")
+        self.assertNotIn("--confine-reads", args)
+        self.assertEqual(args[args.index("--max-time") + 1], "540")
 
     def test_a_repair_forks_the_session(self):
         self.assertNotIn("--fork", self.run_agent("30"))
