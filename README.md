@@ -148,7 +148,7 @@ The reusable workflow takes `provider`, `model`, `agent`, `agent-version`, `max-
 | Input | Default | Description |
 | --- | --- | --- |
 | `agent` | `nextcli` | Agent CLI that runs each check: `nextcli`, `opencode`, or `claude-code`. Only `nextcli` enforces `max-cost`, `max-turns` and the time limit; the others ignore them. |
-| `agent-version` | empty | Version of the agent CLI to install. Defaults to `opencode-ai` 1.19.5, `@anthropic-ai/claude-code` 2.1.312, or `@nextcli/cli` 0.13.0. An installed `cn` at another version is replaced. |
+| `agent-version` | empty | Version of the agent CLI to install. Defaults to `opencode-ai` 1.19.5, `@anthropic-ai/claude-code` 2.1.312, or `@nextcli/cli` 0.22.0. An installed `cn` at another version is replaced. |
 | `max-cost` | `1` | Dollar cap per check. `nextcli` stops at the cap and still returns a result; the comment marks that review partial. Other agents ignore it. The comment shows each cost with where its prices came from: no note for the host's exact price, `catalog price` for the host's list price in NextCLI's models.dev snapshot, `estimated` otherwise, and the snapshot's date when one was used. |
 | `max-output-tokens` | empty | Output tokens one model call may produce, thinking included (`nextcli` only). Empty uses the provider's default, which is 4,096 on DeepSeek and can be used up by thinking before the answer. |
 | `max-turns` | empty | Model calls one check may make (`nextcli` only). At the limit the agent reports what it found so far; the comment marks that review partial. Empty allows one call per 20 seconds of the time left, at most 60. `0` for no limit. |

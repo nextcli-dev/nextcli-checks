@@ -324,7 +324,7 @@ fi
 
 class InstallAgentTest(unittest.TestCase):
     # The @nextcli/cli version install-agent.sh installs by default.
-    DEFAULT_NEXTCLI = "0.13.0"
+    DEFAULT_NEXTCLI = "0.22.0"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
