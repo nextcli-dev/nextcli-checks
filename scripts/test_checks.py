@@ -2334,10 +2334,10 @@ class NeutralizePrConfigTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def run_script(self) -> subprocess.CompletedProcess:
+    def run_script(self, base: Path | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
             ["bash", str(Path(__file__).parent / "neutralize-pr-config.sh"),
-             str(self.checkout), str(self.dest)],
+             str(self.checkout), str(self.dest), str(base or "")],
             env={**os.environ, "GITHUB_STEP_SUMMARY": str(self.summary)},
             capture_output=True, text=True,
         )
@@ -2347,11 +2347,13 @@ class NeutralizePrConfigTest(unittest.TestCase):
             ".env", ".env.local", ".claude/settings.json", ".mcp.json",
             "opencode.json", ".opencode/plugin/x.ts", ".continue/.env",
             ".continue/settings.json", ".continue/environment.json",
+            # Without a base checkout the instructions are moved out only
+            "AGENTS.md", ".continue/rules/style.md",
         ]
         for rel in planted:
             self.write(rel)
-        kept = ["src/app.ts", "README.md", "AGENTS.md", ".continue/rules/style.md",
-                ".checks/review.md", "package.json"]
+        kept = ["src/app.ts", "README.md", ".checks/review.md", "package.json",
+                "src/AGENTS.md"]
         for rel in kept:
             self.write(rel)
         (self.checkout / ".env.link").symlink_to("/etc/hostname")
@@ -2367,6 +2369,79 @@ class NeutralizePrConfigTest(unittest.TestCase):
         for rel in kept:
             self.assertTrue((self.checkout / rel).exists(), rel)
         self.assertIn("`.claude`", self.summary.read_text())
+
+    def write_base(self, rel: str, text: str) -> Path:
+        path = Path(self.tmp.name) / "base" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path.parents[len(Path(rel).parts) - 1]
+
+    def test_reads_instructions_rules_and_skills_from_the_base(self):
+        self.write("AGENTS.md", "HEAD instructions")
+        self.write("CLAUDE.md", "HEAD only")
+        self.write(".continue/rules/style.md", "HEAD rule")
+        self.write(".claude/rules/r.md", "HEAD claude rule")
+        self.write(".claude/settings.json", "{}")
+        self.write("src/app.ts", "code")
+        base = self.write_base("AGENTS.md", "BASE instructions")
+        self.write_base(".continue/rules/style.md", "BASE rule")
+        self.write_base(".claude/skills/s/SKILL.md", "BASE skill")
+
+        result = self.run_script(base)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        read = lambda rel: (self.checkout / rel).read_text()
+        self.assertEqual(read("AGENTS.md"), "BASE instructions")
+        self.assertEqual(read(".continue/rules/style.md"), "BASE rule")
+        self.assertEqual(read(".claude/skills/s/SKILL.md"), "BASE skill")
+        # Only in the pull request: moved out, not replaced
+        self.assertFalse((self.checkout / "CLAUDE.md").exists())
+        self.assertFalse((self.checkout / ".claude/rules").exists())
+        self.assertFalse((self.checkout / ".claude/settings.json").exists())
+        self.assertEqual((self.dest / "AGENTS.md").read_text(), "HEAD instructions")
+        self.assertEqual(read("src/app.ts"), "code")
+        self.assertIn("Restored from the base commit", result.stdout)
+        self.assertIn("Read from the base commit instead", self.summary.read_text())
+
+    def test_base_symlinks_stay_inside_the_base_copies(self):
+        self.write("docs/style.md", "HEAD doc")
+        base = self.write_base("AGENTS.md", "BASE instructions")
+        self.write_base(".claude/rules/kept.md", "BASE rule")
+        links = {
+            "CLAUDE.md": "AGENTS.md",
+            ".claude/rules/also.md": "kept.md",
+            # The pull request's own file, and a file outside the repository
+            ".claude/rules/doc.md": "../../docs/style.md",
+            ".claude/rules/host.md": "/etc/hostname",
+        }
+        for rel, target in links.items():
+            (base / rel).symlink_to(target)
+
+        result = self.run_script(base)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.checkout / "CLAUDE.md").read_text(), "BASE instructions")
+        self.assertEqual(
+            (self.checkout / ".claude/rules/also.md").read_text(), "BASE rule"
+        )
+        for rel in (".claude/rules/doc.md", ".claude/rules/host.md"):
+            self.assertFalse(os.path.lexists(self.checkout / rel), rel)
+            self.assertIn(rel, result.stderr)
+        self.assertEqual((self.checkout / "docs/style.md").read_text(), "HEAD doc")
+
+    def test_a_pull_request_symlink_is_moved_not_followed(self):
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("outside")
+        (self.checkout / "AGENTS.md").symlink_to(outside)
+        base = self.write_base("AGENTS.md", "BASE instructions")
+
+        result = self.run_script(base)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.dest / "AGENTS.md").is_symlink())
+        self.assertEqual(outside.read_text(), "outside")
+        self.assertFalse((self.checkout / "AGENTS.md").is_symlink())
+        self.assertEqual((self.checkout / "AGENTS.md").read_text(), "BASE instructions")
 
     def test_a_checkout_without_agent_configuration_is_left_alone(self):
         self.write("src/app.ts")
@@ -2477,7 +2552,7 @@ class DefaultAgentDispatchTest(unittest.TestCase):
                 path.unlink()
         Path("/tmp/pr-truncated.diff").unlink(missing_ok=True)
 
-    def run_checks(self, agent):
+    def run_checks(self, agent, **extra_env):
         env = {
             "PATH": f"{self.bin}:{os.environ['PATH']}",
             "HOME": str(self.tmp.name),
@@ -2488,6 +2563,7 @@ class DefaultAgentDispatchTest(unittest.TestCase):
         }
         if agent is not None:
             env["CHECKS_AGENT"] = agent
+        env.update(extra_env)
         result = subprocess.run(
             ["bash", str(self.scripts / "run-checks.sh")],
             env=env, cwd=self.work, capture_output=True, text=True,
@@ -2503,6 +2579,22 @@ class DefaultAgentDispatchTest(unittest.TestCase):
 
     def test_an_explicit_agent_is_still_honored(self):
         self.assertEqual(self.run_checks("opencode"), ["opencode"])
+
+    def test_the_agent_reads_the_base_commits_agents_md(self):
+        (self.work / "AGENTS.md").write_text("HEAD instructions")
+        base = Path(self.tmp.name) / "base"
+        base.mkdir()
+        (base / "AGENTS.md").write_text("BASE instructions")
+        seen = Path(self.tmp.name) / "seen"
+        adapter = self.scripts / "agents" / "nextcli.sh"
+        adapter.write_text(
+            f"#!/usr/bin/env bash\ncat AGENTS.md > '{seen}'\n"
+            + adapter.read_text().split("\n", 1)[1]
+        )
+
+        self.run_checks(None, CHECKS_BASE_CHECKOUT=str(base))
+
+        self.assertEqual(seen.read_text(), "BASE instructions")
 
 
 if __name__ == "__main__":
