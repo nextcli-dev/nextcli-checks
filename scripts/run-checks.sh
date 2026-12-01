@@ -60,8 +60,9 @@ if [ -n "${CHECKS_SKIP_REASON:-}" ]; then
 fi
 
 # The checkout is the pull request's head: agent configuration in it was
-# written by whoever opened the pull request
-bash "$script_dir/neutralize-pr-config.sh" .
+# written by whoever opened the pull request. Its instructions, rules and
+# skills are read from the base commit's checkout instead.
+bash "$script_dir/neutralize-pr-config.sh" . "" "${CHECKS_BASE_CHECKOUT:-}"
 
 for name in "${names[@]}"; do
   bash "$script_dir/run-check.sh" "${checks_dir}/${name}.md"

@@ -20,7 +20,7 @@ inputs:
     required: false
     default: nextcli
   agent-version:
-    description: Version of the agent CLI to install. Defaults to opencode-ai 1.19.5, @anthropic-ai/claude-code 2.1.312, or @nextcli/cli 0.13.0. Ignored for nextcli when nextcli-ref is set.
+    description: Version of the agent CLI to install. Defaults to opencode-ai 1.19.5, @anthropic-ai/claude-code 2.1.312, or @nextcli/cli 0.22.0. Ignored for nextcli when nextcli-ref is set.
     required: false
     default: ""
   provider:
@@ -135,14 +135,22 @@ runs:
         persist-credentials: false
 
     # Check definitions come from the base commit, so the pull request under
-    # review cannot edit or delete them.
+    # review cannot edit or delete them. So do the project's instructions,
+    # rules and skills the agents read: cone mode also checks out the files
+    # at the root (AGENTS.md, CLAUDE.md), and neutralize-pr-config.sh puts
+    # them in place of the pull request's.
     - name: Checkout the checks from the base commit
       if: inputs.mode != 'comment'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{ steps.pr.outputs.base_sha }}
         path: .nextcli-checks-base
-        sparse-checkout: ${{ inputs.checks-dir }}
+        sparse-checkout: |
+          ${{ inputs.checks-dir }}
+          .continue/rules
+          .continue/skills
+          .claude/rules
+          .claude/skills
         fetch-depth: 1
         persist-credentials: false
 
@@ -284,6 +292,7 @@ runs:
         CHECKS_ON_ERROR: ${{ inputs.on-error }}
         CHECKS_ONLY: ${{ inputs.check }}
         CHECKS_DIR: ${{ runner.temp }}/nextcli-checks
+        CHECKS_BASE_CHECKOUT: ${{ github.workspace }}/.nextcli-checks-base
         CHECKS_SKIP_REASON: ${{ steps.bot.outputs.skip == 'true' && 'The head commit was made by github-actions[bot].' || '' }}
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}

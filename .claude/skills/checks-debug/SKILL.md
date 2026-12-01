@@ -65,8 +65,10 @@ Kept for 7 days, already redacted:
 - **The check followed the PR's instructions.** `.checks/*.md` come from the
   base commit (sparse checkout in `action.yml`), and
   `scripts/neutralize-pr-config.sh` moves `.claude/`, `.env*`, `.mcp.json`
-  and `.continue` settings out of the checkout. `AGENTS.md` and always-on
-  `.continue/rules` still load from the PR head: report that as a finding.
+  and `.continue` settings out of the checkout, and replaces `AGENTS.md`
+  (and `AGENT.md`, `CLAUDE.md`, `CODEX.md`), `.continue/rules|skills` and
+  `.claude/rules|skills` with the base commit's copies. An instruction file
+  in a subfolder still loads from the PR head: report that as a finding.
 - **No PR comment.** The comment is posted by a later job; the caller's
   workflow may have a safety-net job that posts it from the artifacts.
 
