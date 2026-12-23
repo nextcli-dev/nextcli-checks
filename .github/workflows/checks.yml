@@ -57,6 +57,10 @@ on:
         description: Model calls one check may make (nextcli only). At the limit the agent reports what it found so far. Empty allows one call per 20 seconds of the time left, at most 60. 0 for no limit.
         type: string
         default: ""
+      max-diff-bytes:
+        description: Bytes of the pull request's diff in each check's prompt. A larger diff is cut at file boundaries, the files matching the check's paths first, and the agent reads the rest from .checks-diff in the checkout.
+        type: string
+        default: "100000"
       install:
         description: none (default) or auto. auto installs the dependencies of the projects that hold the changed files, in throwaway containers, so the agent can read libraries. A check's `install:` frontmatter overrides it.
         type: string
@@ -183,6 +187,7 @@ jobs:
           max-cost: ${{ inputs.max-cost }}
           max-output-tokens: ${{ inputs.max-output-tokens }}
           max-turns: ${{ inputs.max-turns }}
+          max-diff-bytes: ${{ inputs.max-diff-bytes }}
           install: ${{ inputs.install }}
           timeout-per-check: ${{ inputs.timeout-per-check }}
           on-error: ${{ inputs.on-error }}

@@ -64,7 +64,7 @@ inputs:
     required: false
     default: "10"
   max-diff-bytes:
-    description: Maximum number of PR diff bytes passed to the agent.
+    description: Bytes of the pull request's diff in each check's prompt. A larger diff is cut at file boundaries, the files matching the check's paths first. The prompt names the files left out, and their diffs go to .checks-diff in the checkout, where the agent can read them.
     required: false
     default: "100000"
   on-error:
@@ -220,7 +220,6 @@ runs:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         PR_NUMBER: ${{ steps.pr.outputs.number }}
-        CHECKS_MAX_DIFF_BYTES: ${{ inputs.max-diff-bytes }}
       run: bash "$GITHUB_ACTION_PATH/scripts/prepare-diff.sh"
 
     # Install only when a check this job runs will run its agent and wants
@@ -289,6 +288,7 @@ runs:
         CHECKS_MAX_COST: ${{ inputs.max-cost }}
         CHECKS_MAX_OUTPUT_TOKENS: ${{ inputs.max-output-tokens }}
         CHECKS_MAX_TURNS: ${{ inputs.max-turns }}
+        CHECKS_MAX_DIFF_BYTES: ${{ inputs.max-diff-bytes }}
         CHECKS_ON_ERROR: ${{ inputs.on-error }}
         CHECKS_ONLY: ${{ inputs.check }}
         CHECKS_DIR: ${{ runner.temp }}/nextcli-checks

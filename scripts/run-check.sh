@@ -77,6 +77,14 @@ if [ -z "$provider" ] || [ -z "$model" ]; then
   exit 0
 fi
 
+# The diff this check sees: whole files within CHECKS_MAX_DIFF_BYTES, those
+# matching its paths first. The note names the files left out, whose diffs
+# go to .checks-diff in the checkout, where the agent can read them.
+check_diff="/tmp/check-${name}.diff"
+diff_note="/tmp/check-${name}.diff-note"
+python3 "$script_dir/checks.py" check-diff --check "$check_file" --diff /tmp/pr.diff \
+  --max-bytes "${CHECKS_MAX_DIFF_BYTES:-}" --out "$check_diff" --note "$diff_note" --workspace "$PWD"
+
 # The agent will run: show the check as in progress. close-check-runs.sh
 # completes this run if the job is cancelled or times out.
 if [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${HEAD_SHA:-}" ]; then
@@ -124,7 +132,7 @@ run_agent() {
   if [ "$seconds_left" -lt 1 ]; then
     seconds_left=1
   fi
-  local render_args=(python3 "$script_dir/checks.py" render-prompt --check "$check_file" --diff /tmp/pr-truncated.diff)
+  local render_args=(python3 "$script_dir/checks.py" render-prompt --check "$check_file" --diff "$check_diff" --diff-note "$diff_note")
   if [ "${1:-}" = "retry" ]; then
     render_args+=(--retry)
   elif [ "${1:-}" = "retry-empty" ]; then
@@ -241,7 +249,7 @@ judge_run() {
     write_error_verdict "${message:-The agent rejected this provider configuration.}"
   elif bash "$script_dir/parse-verdict.sh" < "$raw" > "$verdict_file"; then
     if [ "$code" -ne "$LIMIT_EXIT" ] &&
-      python3 "$script_dir/checks.py" empty-review --verdict "$verdict_file" --diff /tmp/pr-truncated.diff; then
+      python3 "$script_dir/checks.py" empty-review --verdict "$verdict_file" --diff "$check_diff"; then
       review_was_empty=true
       return 1
     fi
