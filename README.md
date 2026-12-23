@@ -156,7 +156,7 @@ The reusable workflow takes `provider`, `model`, `agent`, `agent-version`, `max-
 | `nextcli-ref` | empty | Branch, tag, or commit SHA of NextCLI to build from source when `agent` is `nextcli`. When set, `agent-version` is ignored for `nextcli`. |
 | `nextcli-repository` | `https://github.com/nextcli-dev/nextcli.git` | Repository cloned when `nextcli-ref` is set. |
 | `timeout-per-check` | `10` | Minutes allowed for each check, its retry included, before it is reported as an error. `nextcli` 0.13.0 or later gets `--max-time` of the time left minus a minute, so it reports what it found so far before the timeout; the comment marks that review partial. |
-| `max-diff-bytes` | `100000` | Maximum number of PR diff bytes passed to the agent. |
+| `max-diff-bytes` | `100000` | Bytes of the pull request's diff in each check's prompt. A larger diff is cut at file boundaries: the files matching the check's `paths` come first, then the rest in diff order while they fit. The prompt names each file left out, and its diff is written to `.checks-diff/` in the checkout (git-ignored, split into parts NextCLI's Read tool accepts), where the agent can read it. A single file larger than the limit is cut after a whole line. |
 | `on-error` | `neutral` | Check-run conclusion when the agent output cannot be parsed: `neutral` or `failure`. |
 | `check` | empty | Run only this check (the file name without `.md`). |
 | `checks` | empty | Run only these checks, comma-separated (file names without `.md`). Empty runs all. Ignored when `check` is set. |

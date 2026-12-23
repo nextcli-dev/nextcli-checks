@@ -60,8 +60,11 @@ Kept for 7 days, already redacted:
 - **ERROR about provider or configuration.** Exit 2. Check the `provider`,
   `model`, `base-url` inputs and the repository variables they come from.
 - **A finding about code that is there.** Compare `gh pr diff <N> | wc -c`
-  with `max-diff-bytes` (default 100000). The agent saw only
-  `/tmp/pr-truncated.diff`.
+  with `max-diff-bytes` (default 100000). Over it, the prompt held only
+  `/tmp/check-<name>.diff` (whole files, the check's `paths` first) and
+  named the rest in its "Diff not shown" section; their diffs were in
+  `.checks-diff/`. Look in the check's session for whether the agent read
+  the file it reported on.
 - **The check followed the PR's instructions.** `.checks/*.md` come from the
   base commit (sparse checkout in `action.yml`), and
   `scripts/neutralize-pr-config.sh` moves `.claude/`, `.env*`, `.mcp.json`

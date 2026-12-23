@@ -81,7 +81,7 @@ Write concrete pass/fail criteria so the check produces consistent results.
 
 The CI workflow automatically provides context to the agent:
 
-- The full diff and list of changed files
+- The diff and list of changed files. A diff over `max-diff-bytes` is cut at file boundaries, the files matching the check's `paths` first; the prompt names the files left out, and the agent reads their diffs from `.checks-diff/` in the checkout
 - Instructions to only review changed lines
 - Restrictions to not touch pre-existing issues in unchanged code
 

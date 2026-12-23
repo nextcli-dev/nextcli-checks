@@ -909,7 +909,7 @@ class AgentExitCodeTest(unittest.TestCase):
         shutil.copytree(Path(__file__).parent, self.scripts, ignore=shutil.ignore_patterns("__pycache__"))
         self.check = self.root / f"{self.NAME}.md"
         self.check.write_text("---\nname: Exit code test\ndescription: x\n---\nCheck something.\n")
-        Path("/tmp/pr-truncated.diff").write_text("diff --git a/a b/a\n")
+        Path("/tmp/pr.diff").write_text("diff --git a/a b/a\n")
         self.verdict = Path(f"/tmp/check-{self.NAME}.verdict.json")
         # GNU timeout isn't on macOS. The tests don't wait, so a shim is enough.
         self.bin = self.root / "bin"
@@ -2549,7 +2549,7 @@ class DefaultAgentDispatchTest(unittest.TestCase):
         timeout = self.bin / "timeout"
         timeout.write_text('#!/usr/bin/env bash\nshift\nexec "$@"\n')
         timeout.chmod(0o755)
-        Path("/tmp/pr-truncated.diff").write_text("diff --git a/a b/a\n")
+        Path("/tmp/pr.diff").write_text("diff --git a/a b/a\n")
         # run-checks.sh neutralizes the working directory: run it in an empty
         # one, so it never moves this repository's own .claude/ or .env files.
         self.work = root / "work"
@@ -2564,7 +2564,7 @@ class DefaultAgentDispatchTest(unittest.TestCase):
                 shutil.rmtree(path)
             else:
                 path.unlink()
-        Path("/tmp/pr-truncated.diff").unlink(missing_ok=True)
+        Path("/tmp/pr.diff").unlink(missing_ok=True)
 
     def run_checks(self, agent, **extra_env):
         env = {
@@ -2609,6 +2609,301 @@ class DefaultAgentDispatchTest(unittest.TestCase):
         self.run_checks(None, CHECKS_BASE_CHECKOUT=str(base))
 
         self.assertEqual(seen.read_text(), "BASE instructions")
+
+
+def file_diff(path: str, lines: list[str], header: str = "") -> str:
+    """One file's section of a diff, adding `lines`."""
+    head = header or f"diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n"
+    return head + f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+
+
+def sized(path: str, size: int) -> str:
+    """A section of about `size` bytes, in 100-byte lines."""
+    return file_diff(path, ["x" * 99] * (size // 101))
+
+
+class DiffBudgetTest(unittest.TestCase):
+    """checks.py check-diff: the diff one check sees within max-diff-bytes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.check = self.root / "review.md"
+        self.check.write_text("---\nname: Review\n---\nCHECK BODY TEXT\n")
+        self.diff = self.root / "pr.diff"
+        self.out = self.root / "check.diff"
+        self.note = self.root / "check.diff-note"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def check_diff(self, diff: str, max_bytes: str = "100000", paths: list[str] | None = None):
+        if paths is not None:
+            listed = "".join(f'  - "{p}"\n' for p in paths)
+            self.check.write_text(f"---\nname: Review\npaths:\n{listed}---\nCHECK BODY TEXT\n")
+        self.diff.write_bytes(diff.encode())
+        result = subprocess.run(
+            ["python3", "-I", str(MODULE_PATH), "check-diff", "--check", str(self.check),
+             "--diff", str(self.diff), "--max-bytes", max_bytes, "--out", str(self.out),
+             "--note", str(self.note), "--workspace", str(self.work)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.out.read_bytes().decode(), self.note.read_text(), result.stderr
+
+    def parts(self) -> Path:
+        return self.work / checks.DIFF_PARTS_DIR
+
+    def test_a_diff_within_the_limit_is_given_whole(self):
+        diff = sized("a.ts", 30_000) + sized("b.ts", 30_000)
+        out, note, _ = self.check_diff(diff)
+        self.assertEqual(out, diff)
+        self.assertEqual(note, "")
+        self.assertFalse(self.parts().exists())
+
+    def test_a_missing_diff_is_empty(self):
+        result = subprocess.run(
+            ["python3", "-I", str(MODULE_PATH), "check-diff", "--check", str(self.check),
+             "--diff", str(self.root / "missing"), "--out", str(self.out),
+             "--note", str(self.note), "--workspace", str(self.work)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.out.read_text(), self.note.read_text()), ("", ""))
+
+    def test_the_diff_is_cut_between_files_and_the_rest_is_readable(self):
+        a, b, c = sized("a.ts", 40_000), sized("b.ts", 40_000), sized("c.ts", 40_000)
+        out, note, _ = self.check_diff(a + b + c)
+        self.assertEqual(out, a + b)
+        self.assertIn("## Diff not shown", note)
+        self.assertIn("holds 2 of its 3 files", note)
+        self.assertIn("- `c.ts`: `.checks-diff/0003.diff`", note)
+        self.assertNotIn("`a.ts`", note)
+        self.assertEqual((self.parts() / "0003.diff").read_text(), c)
+        self.assertEqual((self.parts() / ".gitignore").read_text(), "*\n")
+        self.assertEqual((self.parts() / "review.txt").read_text(), "c.ts\t.checks-diff/0003.diff\n")
+
+    def test_files_matching_the_checks_paths_come_first(self):
+        ts, sql = sized("src/a.ts", 80_000), sized("db/001.sql", 30_000)
+        out, note, _ = self.check_diff(ts + sql)
+        self.assertEqual(out, ts)
+        out, note, _ = self.check_diff(ts + sql, paths=["**/*.sql"])
+        self.assertEqual(out, sql)
+        self.assertIn("those matching this check's paths first", note)
+        self.assertIn("- `src/a.ts`: `.checks-diff/0001.diff`", note)
+
+    def test_a_file_that_does_not_fit_leaves_room_for_later_ones(self):
+        big, b, c = sized("big.json", 150_000), sized("b.ts", 20_000), sized("c.ts", 20_000)
+        out, note, _ = self.check_diff(big + b + c)
+        self.assertEqual(out, b + c)
+        self.assertIn("- `big.json`: `.checks-diff/0001.1.diff` to `.checks-diff/0001.2.diff` (2 parts)", note)
+
+    def test_one_file_over_the_limit_is_cut_after_a_line_and_split_into_parts(self):
+        # Many short lines, a CRLF line, a form feed that is not a line end,
+        # and one minified line of 2-byte characters longer than a part.
+        lines = ["line %05d" % n for n in range(12_000)]
+        lines += ["crlf\r", "form\x0cdiff --git a/x b/x", "\u00e9" * 120_000]
+        section = file_diff("big.txt", lines)
+        out, note, _ = self.check_diff(section, max_bytes="50000")
+        self.assertTrue(section.startswith(out))
+        self.assertTrue(out.endswith("\n"))
+        self.assertLessEqual(len(out.encode()), 50_000)
+        self.assertGreater(len(out.encode()), 49_000)
+        self.assertIn("No file's diff fits in it whole, so the diff above holds only the first lines of `big.txt`", note)
+        files = sorted(self.parts().glob("0001.*.diff"), key=lambda p: int(p.name.split(".")[1]))
+        self.assertGreater(len(files), 3)
+        for part in files:
+            text = part.read_bytes().decode()
+            # nextcli's Read tool refuses over 100,000 characters or 5,000 lines.
+            self.assertLessEqual(len(text.encode()), checks.PART_MAX_BYTES)
+            self.assertLessEqual(len(text.split("\n")), 5_000)
+        self.assertEqual(b"".join(p.read_bytes() for p in files), section.encode())
+        self.assertEqual(len(checks.split_diff(section)), 1)
+
+    def test_an_invalid_byte_does_not_stop_the_prompt(self):
+        # head -c used to cut inside a character, which render-prompt then
+        # failed to read.
+        self.diff.write_bytes(sized("a.ts", 60_000).encode() + b"+caf\xe9\n" + sized("b.ts", 60_000).encode())
+        subprocess.run(
+            ["python3", "-I", str(MODULE_PATH), "check-diff", "--check", str(self.check),
+             "--diff", str(self.diff), "--out", str(self.out), "--note", str(self.note),
+             "--workspace", str(self.work)],
+            check=True,
+        )
+        self.assertIn("+caf\ufffd\n", self.out.read_text())
+        subprocess.run(
+            ["python3", "-I", str(MODULE_PATH), "render-prompt", "--check", str(self.check),
+             "--diff", str(self.out), "--diff-note", str(self.note)],
+            capture_output=True, check=True,
+        )
+
+    def test_paths_of_renamed_deleted_binary_and_quoted_files(self):
+        diff = (
+            "diff --git a/old/name.ts b/new/name.ts\nsimilarity index 100%\n"
+            "rename from old/name.ts\nrename to new/name.ts\n"
+            "diff --git a/gone.ts b/gone.ts\ndeleted file mode 100644\nindex 1..0\n"
+            "--- a/gone.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n--- a/not-a-header\n"
+            "diff --git a/new.ts b/new.ts\nnew file mode 100644\n--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1 @@\n+x\n"
+            "diff --git a/img/sp ace.png b/img/sp ace.png\nindex 1..2 100644\n"
+            "Binary files a/img/sp ace.png and b/img/sp ace.png differ\n"
+            'diff --git "a/docs/\\303\\251t\\303\\251.md" "b/docs/\\303\\251t\\303\\251.md"\nindex 1..2 100644\n'
+            '--- "a/docs/\\303\\251t\\303\\251.md"\n+++ "b/docs/\\303\\251t\\303\\251.md"\n@@ -1 +1 @@\n-a\n+b\n'
+            "diff --git a/sp ace.ts b/sp ace.ts\n--- a/sp ace.ts\t\n+++ b/sp ace.ts\t\n@@ -1 +1 @@\n-a\n+b\n"
+        )
+        self.assertEqual(
+            [s.paths for s in checks.split_diff(diff)],
+            [["old/name.ts", "new/name.ts"], ["gone.ts"], ["new.ts"], ["img/sp ace.png"], ["docs/été.md"], ["sp ace.ts"]],
+        )
+
+    def test_a_renamed_file_matches_the_paths_by_its_old_name(self):
+        moved = file_diff("lib/b.ts", ["y" * 99] * 300, header="diff --git a/db/a.sql b/lib/b.ts\nrename from db/a.sql\nrename to lib/b.ts\n--- a/db/a.sql\n+++ b/lib/b.ts\n")
+        other = sized("src/c.ts", 40_000)
+        selection = checks.select_diff(other + moved, 40_000, ["db/*.sql"])
+        self.assertEqual(selection.text, moved)
+
+    def test_a_checkout_that_controls_the_folder_gets_no_files(self):
+        diff = sized("a.ts", 60_000) + sized("b.ts", 60_000)
+        outside = self.root / "outside"
+        outside.mkdir()
+        cases = {
+            "symlink": lambda: self.parts().symlink_to(outside, target_is_directory=True),
+            "file": lambda: self.parts().write_text("x"),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                out, note, stderr = self.check_diff(diff)
+                self.assertEqual(out, sized("a.ts", 60_000))
+                self.assertIn("could not be written to the checkout", note)
+                self.assertIn("- `b.ts`\n", note)
+                self.assertNotIn(".checks-diff/", note)
+                self.assertIn("::warning::", stderr)
+                self.assertEqual(list(outside.iterdir()), [])
+                self.parts().unlink()
+
+    def test_a_folder_the_pull_request_tracks_gets_no_files(self):
+        git = ["git", "-C", str(self.work), "-c", "user.email=t@example.com", "-c", "user.name=t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        self.parts().mkdir()
+        (self.parts() / "0002.diff").write_text("from the pull request\n")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "x"], check=True)
+        _, note, _ = self.check_diff(sized("a.ts", 60_000) + sized("b.ts", 60_000))
+        self.assertIn("could not be written to the checkout", note)
+        self.assertEqual((self.parts() / "0002.diff").read_text(), "from the pull request\n")
+        self.assertFalse((self.parts() / ".gitignore").exists())
+
+    def test_a_link_at_a_parts_name_is_replaced_not_followed(self):
+        target = self.root / "target"
+        target.write_text("keep\n")
+        self.parts().mkdir()
+        (self.parts() / "0002.diff").symlink_to(target)
+        b = sized("b.ts", 60_000)
+        self.check_diff(sized("a.ts", 60_000) + b)
+        self.assertEqual(target.read_text(), "keep\n")
+        self.assertFalse((self.parts() / "0002.diff").is_symlink())
+        self.assertEqual((self.parts() / "0002.diff").read_text(), b)
+
+    def test_the_note_lists_60_files_and_the_index_all(self):
+        diff = "".join(sized(f"f{n:03d}.ts", 2_000) for n in range(100))
+        out, note, _ = self.check_diff(diff, max_bytes="10000")
+        shown = len(checks.split_diff(out))
+        omitted = 100 - shown
+        self.assertEqual(note.count("\n- `f"), checks.NOTE_MAX_FILES)
+        self.assertIn(f"- and {omitted - checks.NOTE_MAX_FILES} more files, listed in `.checks-diff/review.txt`", note)
+        index = (self.parts() / "review.txt").read_text().splitlines()
+        self.assertEqual(len(index), omitted)
+        self.assertEqual(index[-1], "f099.ts\t.checks-diff/0100.diff")
+
+    def test_the_note_is_text_in_the_prompt(self):
+        diff = sized("a.ts", 60_000) + sized("src/@@CHECK_BODY@@`x.ts", 60_000)
+        out, _, _ = self.check_diff(diff)
+        prompt = subprocess.run(
+            ["python3", "-I", str(MODULE_PATH), "render-prompt", "--check", str(self.check),
+             "--diff", str(self.out), "--diff-note", str(self.note)],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertEqual(prompt.count("CHECK BODY TEXT"), 1)
+        self.assertIn("- `src/@@CHECK_BODY@@?x.ts`: `.checks-diff/0002.diff`", prompt)
+        self.assertLess(prompt.index(out[-50:]), prompt.index("## Diff not shown"), "the note follows the diff")
+        self.assertLess(prompt.index("## Diff not shown"), prompt.index("## Dependencies"))
+
+    def test_an_invalid_limit_uses_the_default(self):
+        diff = sized("a.ts", 60_000) + sized("b.ts", 60_000)
+        for value in ("abc", "0", "-5", "1e5"):
+            with self.subTest(value):
+                out, _, stderr = self.check_diff(diff, max_bytes=value)
+                self.assertEqual(out, sized("a.ts", 60_000))
+                self.assertIn(f"max-diff-bytes '{value}' is not a positive number", stderr)
+        out, _, stderr = self.check_diff(diff, max_bytes="")
+        self.assertEqual((out, stderr), (sized("a.ts", 60_000), ""))
+
+
+class RunCheckDiffTest(unittest.TestCase):
+    """run-check.sh gives the agent its check's diff and note, from the
+    directory it runs in."""
+
+    NAME = "diff-budget-test"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.scripts = root / "scripts"
+        shutil.copytree(Path(__file__).parent, self.scripts, ignore=shutil.ignore_patterns("__pycache__"))
+        verdict = json.dumps({"verdict": "PASS", "summary": "ok", "complete": True, "findings": []})
+        (self.scripts / "agents" / "nextcli.sh").write_text(f"#!/usr/bin/env bash\nprintf '%s' '{verdict}'\n")
+        self.check = root / f"{self.NAME}.md"
+        self.check.write_text("---\nname: Budget\npaths:\n  - \"**/*.sql\"\n---\nCheck it.\n")
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        shim = self.bin / "timeout"
+        shim.write_text('#!/usr/bin/env bash\nshift\nexec "$@"\n')
+        shim.chmod(0o755)
+        self.work = root / "work"
+        self.work.mkdir()
+        self.env = {
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "HOME": str(root),
+            "CHECKS_AGENT": "nextcli",
+            "CHECKS_PROVIDER": "openai-compatible",
+            "CHECKS_MODEL": "m",
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        Path("/tmp/pr.diff").unlink(missing_ok=True)
+        for path in Path("/tmp").glob(f"check-{self.NAME}.*"):
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+    def run_check(self, diff: str, **env) -> str:
+        Path("/tmp/pr.diff").write_text(diff)
+        result = subprocess.run(
+            ["bash", str(self.scripts / "run-check.sh"), str(self.check)],
+            env={**self.env, **env}, cwd=self.work, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(Path(f"/tmp/check-{self.NAME}.verdict.json").read_text())["verdict"], "PASS")
+        return Path(f"/tmp/check-{self.NAME}.prompt").read_text()
+
+    def test_a_large_diff_is_fitted_to_the_check(self):
+        ts, sql = sized("src/a.ts", 30_000), sized("db/001.sql", 30_000)
+        prompt = self.run_check(ts + sql, CHECKS_MAX_DIFF_BYTES="40000")
+        self.assertIn(sql, prompt)
+        self.assertNotIn("+++ b/src/a.ts", prompt)
+        self.assertIn("- `src/a.ts`: `.checks-diff/0001.diff`", prompt)
+        self.assertEqual((self.work / ".checks-diff" / "0001.diff").read_text(), ts)
+
+    def test_the_default_limit_gives_a_small_diff_whole(self):
+        diff = sized("src/a.ts", 30_000)
+        prompt = self.run_check(diff)
+        self.assertIn(diff, prompt)
+        self.assertNotIn("## Diff not shown", prompt)
+        self.assertFalse((self.work / ".checks-diff").exists())
 
 
 if __name__ == "__main__":

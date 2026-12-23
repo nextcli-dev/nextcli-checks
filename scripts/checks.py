@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from posixpath import basename
@@ -166,19 +167,21 @@ def render_prompt(
     empty_review: bool = False,
     dependencies: str = "",
     repair: bool = False,
+    diff_note: str = "",
 ) -> str:
     if repair:
         return REPAIR_PROMPT + answer_format() + "\n"
     template = (SCRIPT_DIR / "prompt.md").read_text()
     values = {
         "PR_DIFF": diff,
+        "DIFF_NOTE": diff_note,
         "DEPENDENCIES": dependencies or render_dependencies([]),
         "CHECK_BODY": check_body,
         "ANSWER_FORMAT": answer_format(),
     }
     # One pass, so a placeholder written inside the diff is left as text.
     text = re.sub(
-        r"@@(PR_DIFF|DEPENDENCIES|CHECK_BODY|ANSWER_FORMAT)@@",
+        r"@@(PR_DIFF|DIFF_NOTE|DEPENDENCIES|CHECK_BODY|ANSWER_FORMAT)@@",
         lambda m: values[m.group(1)],
         template,
     )
@@ -194,6 +197,278 @@ def render_prompt(
             "Reply with only the JSON object, with no markdown fences and no other text.\n"
         )
     return text
+
+
+# A diff over max-diff-bytes. Each check gets whole files, those matching its
+# paths first, and a note naming the rest. Their diffs go to DIFF_PARTS_DIR in
+# the checkout, one file each, split so every part fits nextcli's Read tool,
+# which refuses a file over 100,000 characters or 5,000 lines.
+DIFF_PARTS_DIR = ".checks-diff"
+DEFAULT_MAX_DIFF_BYTES = 100_000
+PART_MAX_BYTES = 90_000
+PART_MAX_LINES = 4_000
+# Files the note names; all of them are in the check's index file.
+NOTE_MAX_FILES = 60
+
+
+class DiffSection:
+    """One file's part of a diff: its `diff --git` header and what follows."""
+
+    def __init__(self, index: int, text: str, paths: list[str]):
+        self.index = index
+        self.text = text
+        self.paths = paths
+        self.size = len(text.encode())
+
+    @property
+    def path(self) -> str:
+        return self.paths[-1] if self.paths else ""
+
+
+def _unquote_git_path(value: str) -> str:
+    """Git quotes a path with special characters as a C string with octal
+    escapes for UTF-8 bytes."""
+    if len(value) < 2 or not (value.startswith('"') and value.endswith('"')):
+        return value
+    raw = value[1:-1]
+    try:
+        return raw.encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8")
+    except (UnicodeError, ValueError):
+        return raw
+
+
+def _strip_side(path: str) -> str:
+    return path[2:] if path[:2] in ("a/", "b/") else path
+
+
+def _header_paths(rest: str) -> list[str]:
+    """Paths from `diff --git a/X b/Y` when the section names them nowhere
+    else (a binary or mode-only change)."""
+    quoted = re.fullmatch(r'("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")', rest)
+    if quoted:
+        return [_strip_side(_unquote_git_path(q)) for q in quoted.groups()]
+    # Unquoted, with the same path on both sides: "a/" + X + " b/" + X.
+    length = (len(rest) - 5) // 2
+    path = rest[2 : 2 + length]
+    if length > 0 and rest == f"a/{path} b/{path}":
+        return [path]
+    return []
+
+
+def _section_paths(lines: list[str]) -> list[str]:
+    found: list[str] = []
+    for line in lines[1:]:
+        if line.startswith("@@"):
+            break
+        value = line.rstrip("\n")
+        for prefix in ("rename from ", "rename to ", "copy from ", "copy to "):
+            if value.startswith(prefix):
+                found.append(_unquote_git_path(value[len(prefix) :]))
+        if value.startswith(("--- ", "+++ ")):
+            path = _unquote_git_path(value[4:].rstrip("\t"))
+            if path != "/dev/null":
+                found.append(_strip_side(path))
+    if not found and lines[0].startswith("diff --git "):
+        found = _header_paths(lines[0][len("diff --git ") :].rstrip("\n"))
+    return list(dict.fromkeys(found))
+
+
+def _lines(text: str) -> list[str]:
+    """Lines with their "\n". Not splitlines, which also splits at a form
+    feed or U+2028 inside a changed line."""
+    lines = [line + "\n" for line in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
+    return lines if lines[-1] else lines[:-1]
+
+
+def split_diff(diff: str) -> list[DiffSection]:
+    """The diff's sections in order, numbered from 1. Text before the first
+    `diff --git` line is a section with no paths."""
+    chunks: list[list[str]] = []
+    for line in _lines(diff):
+        if line.startswith("diff --git ") or not chunks:
+            chunks.append([])
+        chunks[-1].append(line)
+    return [DiffSection(i, "".join(lines), _section_paths(lines)) for i, lines in enumerate(chunks, 1)]
+
+
+def _cut_at_line(text: str, max_bytes: int) -> str:
+    """The longest run of whole lines from the start within max_bytes."""
+    kept, size = [], 0
+    for line in _lines(text):
+        size += len(line.encode())
+        if size > max_bytes:
+            break
+        kept.append(line)
+    return "".join(kept)
+
+
+class DiffSelection:
+    def __init__(self, text: str, total: int, sections: list[DiffSection], omitted: list[DiffSection], cut: DiffSection | None):
+        self.text = text
+        self.total = total
+        self.sections = sections
+        self.omitted = omitted
+        self.cut = cut
+
+
+def select_diff(diff: str, max_bytes: int, patterns: list[str] | None = None) -> DiffSelection:
+    """The diff a check sees: all of it when it fits in max_bytes; otherwise
+    whole sections, those matching `patterns` first, each taken while it
+    fits. When none fits, the first is cut after a whole line."""
+    total = len(diff.encode())
+    if total <= max_bytes:
+        return DiffSelection(diff, total, [], [], None)
+    sections = split_diff(diff)
+
+    def wanted(section: DiffSection) -> bool:
+        return any(path_matches(p, pattern) for p in section.paths for pattern in patterns or [])
+
+    order = sorted(sections, key=lambda s: (not wanted(s), s.index))
+    left, shown = max_bytes, set()
+    for section in order:
+        if section.size <= left:
+            shown.add(section.index)
+            left -= section.size
+    omitted = [s for s in order if s.index not in shown]
+    if shown:
+        return DiffSelection("".join(s.text for s in sections if s.index in shown), total, sections, omitted, None)
+    first = order[0]
+    return DiffSelection(_cut_at_line(first.text, max_bytes), total, sections, omitted, first)
+
+
+def _split_part(text: str) -> list[str]:
+    """Whole lines, at most PART_MAX_BYTES and PART_MAX_LINES each. A longer
+    line is split on its own."""
+    parts: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in _lines(text):
+        pieces = [line]
+        if len(line.encode()) > PART_MAX_BYTES:
+            # 4 bytes per character at most, so a piece stays in the limit.
+            step = PART_MAX_BYTES // 4
+            pieces = [line[i : i + step] for i in range(0, len(line), step)]
+        for piece in pieces:
+            piece_size = len(piece.encode())
+            if current and (size + piece_size > PART_MAX_BYTES or len(current) >= PART_MAX_LINES):
+                parts.append("".join(current))
+                current, size = [], 0
+            current.append(piece)
+            size += piece_size
+    if current:
+        parts.append("".join(current))
+    return parts or [""]
+
+
+def _unsafe_parts_dir(workspace: Path) -> bool:
+    """The pull request controls the checkout: DIFF_PARTS_DIR there may be a
+    symlink, a file, or hold its own files. The same rule as install-deps.sh."""
+    path = workspace / DIFF_PARTS_DIR
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        return True
+    try:
+        tracked = subprocess.run(
+            ["git", "-C", str(workspace), "ls-files", "--", DIFF_PARTS_DIR],
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        tracked = ""
+    return bool(tracked.strip())
+
+
+def _write_new(path: Path, text: str) -> None:
+    """Replace a file without following a symlink at its name."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(text.encode())
+
+
+def write_diff_parts(workspace: Path, sections: list[DiffSection], index_name: str) -> dict[int, list[str]] | None:
+    """Write each section to DIFF_PARTS_DIR, and an index of all of them.
+    Returns the part paths by section, or None when the folder isn't safe."""
+    if _unsafe_parts_dir(workspace):
+        print(f"::warning::{DIFF_PARTS_DIR} in the checkout is a link, a file or tracked; the left-out diffs are not written.", file=sys.stderr)
+        return None
+    folder = workspace / DIFF_PARTS_DIR
+    written: dict[int, list[str]] = {}
+    try:
+        folder.mkdir(exist_ok=True)
+        # Search skips it, as it does .checks-deps; the note gives each path.
+        _write_new(folder / ".gitignore", "*\n")
+        for section in sections:
+            parts = _split_part(section.text)
+            names = [f"{section.index:04d}.diff"] if len(parts) == 1 else [f"{section.index:04d}.{n}.diff" for n in range(1, len(parts) + 1)]
+            for name, part in zip(names, parts):
+                _write_new(folder / name, part)
+            written[section.index] = [f"{DIFF_PARTS_DIR}/{name}" for name in names]
+        lines = [f"{s.path or '(unknown path)'}\t{' '.join(written[s.index])}\n" for s in sections]
+        _write_new(folder / index_name, "".join(lines))
+    except OSError as error:
+        print(f"::warning::Could not write the left-out diffs to {DIFF_PARTS_DIR}: {error}", file=sys.stderr)
+        return None
+    return written
+
+
+def _shown_path(path: str) -> str:
+    """A path from the diff, safe inside inline code."""
+    return "`" + re.sub(r"[`\x00-\x1f]", "?", path or "(unknown path)") + "`"
+
+
+def _kb(size: int) -> str:
+    return f"{size / 1000:,.0f} KB"
+
+
+def render_diff_note(selection: DiffSelection, max_bytes: int, parts: dict[int, list[str]] | None, index_path: str, by_paths: bool) -> str:
+    """What the check is told about the diff it doesn't see. Empty when it
+    sees all of it."""
+    if not selection.omitted:
+        return ""
+    size = f"The pull request's diff is {_kb(selection.total)}, over this check's limit of {_kb(max_bytes)}."
+    if selection.cut is not None:
+        held = (
+            f"No file's diff fits in it whole, so the diff above holds only the first lines of "
+            f"{_shown_path(selection.cut.path)}, and leaves out the files below."
+        )
+    else:
+        shown = len(selection.sections) - len(selection.omitted)
+        order = ", those matching this check's paths first," if by_paths else ""
+        held = f"The diff above holds {shown} of its {len(selection.sections)} files{order} and leaves out the files below."
+    lines = ["## Diff not shown", "", f"{size} {held}"]
+    if parts is None:
+        lines.append("Their diffs could not be written to the checkout. Read the changed files themselves where you need them.")
+    else:
+        lines.append(
+            "Each file's diff is in the file named after it, inside the checkout. Read those you need, as you would a source file. "
+            "Report a finding against the changed file's own path and line, not the diff file."
+        )
+    lines.append("")
+    for section in selection.omitted[:NOTE_MAX_FILES]:
+        if parts is None:
+            lines.append(f"- {_shown_path(section.path)}")
+            continue
+        names = parts[section.index]
+        where = f"`{names[0]}`" if len(names) == 1 else f"`{names[0]}` to `{names[-1]}` ({len(names)} parts)"
+        lines.append(f"- {_shown_path(section.path)}: {where}")
+    rest = len(selection.omitted) - NOTE_MAX_FILES
+    if rest > 0:
+        where = f", listed in `{index_path}`" if parts is not None else ""
+        lines.append(f"- and {rest} more files{where}")
+    return "\n".join(lines) + "\n"
+
+
+def max_diff_bytes(value: str) -> int:
+    """A positive byte count, or the default for an empty or invalid one."""
+    value = (value or "").strip()
+    if value.isdigit() and int(value) > 0:
+        return int(value)
+    if value:
+        print(f"::warning::max-diff-bytes '{value}' is not a positive number; using {DEFAULT_MAX_DIFF_BYTES}.", file=sys.stderr)
+    return DEFAULT_MAX_DIFF_BYTES
 
 
 # Where install-deps.sh puts the dependencies of ecosystems whose packages
@@ -1688,6 +1963,7 @@ def cmd_render_prompt(args: argparse.Namespace) -> int:
     _frontmatter, body = parse_frontmatter(text)
     diff = Path(args.diff).read_text() if args.diff else ""
     dependencies = render_dependencies(read_dependency_results(args.deps)) if args.deps else ""
+    diff_note = Path(args.diff_note).read_text() if args.diff_note else ""
     sys.stdout.write(
         render_prompt(
             body,
@@ -1696,8 +1972,30 @@ def cmd_render_prompt(args: argparse.Namespace) -> int:
             empty_review=args.retry_empty,
             dependencies=dependencies,
             repair=args.repair,
+            diff_note=diff_note,
         )
     )
+    return 0
+
+
+def cmd_check_diff(args: argparse.Namespace) -> int:
+    """Write the diff one check sees to --out, and to --note what it leaves
+    out. A missing diff is an empty one."""
+    frontmatter, _body = parse_frontmatter(Path(args.check).read_text())
+    patterns = frontmatter.get("paths") or []
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    diff_file = Path(args.diff)
+    # Bytes, so CRLF in a changed line stays as it is. An invalid byte
+    # becomes U+FFFD, so the prompt can be read as UTF-8.
+    diff = diff_file.read_bytes().decode("utf-8", errors="replace") if diff_file.is_file() else ""
+    limit = max_diff_bytes(args.max_bytes)
+    selection = select_diff(diff, limit, patterns)
+    index_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(args.check).stem) + ".txt"
+    parts = write_diff_parts(Path(args.workspace), selection.omitted, index_name) if selection.omitted else None
+    note = render_diff_note(selection, limit, parts, f"{DIFF_PARTS_DIR}/{index_name}", bool(patterns))
+    Path(args.out).write_bytes(selection.text.encode())
+    Path(args.note).write_bytes(note.encode())
     return 0
 
 
@@ -2194,7 +2492,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="The short prompt that asks the agent's own session for its verdict again.",
     )
     render.add_argument("--deps", help="install-deps.sh results: ecosystem, location, status per line")
+    render.add_argument("--diff-note", help="check-diff's note on the diff the prompt leaves out")
     render.set_defaults(func=cmd_render_prompt)
+
+    check_diff = sub.add_parser(
+        "check-diff",
+        help="Write the diff one check sees within max-diff-bytes, and a note on the files it leaves out.",
+    )
+    check_diff.add_argument("--check", required=True)
+    check_diff.add_argument("--diff", required=True, help="The pull request's whole diff.")
+    check_diff.add_argument("--max-bytes", default="")
+    check_diff.add_argument("--out", required=True)
+    check_diff.add_argument("--note", required=True)
+    check_diff.add_argument("--workspace", default=".", help="The checkout the agent reads; the left-out diffs go there.")
+    check_diff.set_defaults(func=cmd_check_diff)
 
     plan = sub.add_parser(
         "deps-plan",
