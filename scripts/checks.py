@@ -406,7 +406,7 @@ def write_diff_parts(workspace: Path, sections: list[DiffSection], index_name: s
             for name, part in zip(names, parts):
                 _write_new(folder / name, part)
             written[section.index] = [f"{DIFF_PARTS_DIR}/{name}" for name in names]
-        lines = [f"{s.path or '(unknown path)'}\t{' '.join(written[s.index])}\n" for s in sections]
+        lines = [f"{_path_label(s.path)}\t{' '.join(written[s.index])}\n" for s in sections]
         _write_new(folder / index_name, "".join(lines))
     except OSError as error:
         print(f"::warning::Could not write the left-out diffs to {DIFF_PARTS_DIR}: {error}", file=sys.stderr)
@@ -414,9 +414,15 @@ def write_diff_parts(workspace: Path, sections: list[DiffSection], index_name: s
     return written
 
 
+def _path_label(path: str) -> str:
+    """A path from the diff on one line: a tab or newline in it (git quotes
+    them) can't start another field or entry."""
+    return re.sub(r"[\x00-\x1f\x7f]", "?", path or "(unknown path)")
+
+
 def _shown_path(path: str) -> str:
     """A path from the diff, safe inside inline code."""
-    return "`" + re.sub(r"[`\x00-\x1f]", "?", path or "(unknown path)") + "`"
+    return "`" + _path_label(path).replace("`", "?") + "`"
 
 
 def _kb(size: int) -> str:

@@ -2817,6 +2817,14 @@ class DiffBudgetTest(unittest.TestCase):
         self.assertEqual(len(index), omitted)
         self.assertEqual(index[-1], "f099.ts\t.checks-diff/0100.diff")
 
+    def test_a_tab_or_newline_in_a_path_stays_on_its_index_line(self):
+        quoted = '"b/x\\ty\\nz.ts"'
+        header = f'diff --git "a/x\\ty\\nz.ts" {quoted}\n--- "a/x\\ty\\nz.ts"\n+++ {quoted}\n'
+        odd = file_diff("", ["x" * 99] * 600, header=header)
+        _, note, _ = self.check_diff(sized("a.ts", 60_000) + odd)
+        self.assertEqual((self.parts() / "review.txt").read_text(), "x?y?z.ts\t.checks-diff/0002.diff\n")
+        self.assertIn("- `x?y?z.ts`: `.checks-diff/0002.diff`", note)
+
     def test_the_note_is_text_in_the_prompt(self):
         diff = sized("a.ts", 60_000) + sized("src/@@CHECK_BODY@@`x.ts", 60_000)
         out, _, _ = self.check_diff(diff)
